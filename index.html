@@ -1,0 +1,222 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self' https://api.github.com; base-uri 'none'; form-action 'none'">
+<title>MarketIntel</title>
+<style>
+/* the colours of the page behind it (research/page/style.css) */
+:root{color-scheme:dark;--bg:#0a0c0f;--card:#101317;--text:#e3e6ea;--soft:#a4acb8;--rule:#343c47;--link:#5fa8f5;--bad:#f2706f}
+:root[data-theme=light]{color-scheme:light;--bg:#eef0f2;--card:#fff;--text:#14181d;--soft:#4a5360;--rule:#b9c1cb;--link:#1b62b8;--bad:#c22f33}
+*{box-sizing:border-box}
+body{margin:0;min-height:100vh;display:grid;place-items:center;padding:16px;background:var(--bg);color:var(--text);
+font:14px/1.45 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+main{width:min(340px,100%);background:var(--card);border:1px solid var(--rule);border-radius:3px;padding:20px}
+h1{font-size:15px;font-weight:600;margin:0 0 2px}p{margin:0 0 14px;color:var(--soft)}#said{color:var(--bad);min-height:1.45em;margin:10px 0 0}
+label{display:block;font-size:13px;color:var(--soft)}
+input[type=password],button{font:inherit;font-size:16px;width:100%;padding:8px 10px;border:1px solid var(--rule);border-radius:3px;
+background:var(--bg);color:var(--text);margin-top:5px}
+button{font-size:14px;background:none;border-color:var(--link);color:var(--link);margin-top:14px;cursor:pointer}button:disabled{opacity:.6}
+:focus-visible{outline:2px solid var(--link);outline-offset:1px}
+.keep{display:flex;gap:8px;align-items:center;margin-top:12px}.hide{position:absolute;left:-9999px}
+[hidden]{display:none!important}
+</style>
+<script>try{document.documentElement.dataset.theme=localStorage.getItem('marketintel-theme')||'dark'}catch{/* dark */}</script>
+</head>
+<body>
+<main>
+<h1>MarketIntel</h1>
+<p id="status">Opening&hellip;</p>
+<form id="ask" hidden>
+<input class="hide" type="text" name="username" value="marketintel" autocomplete="username" tabindex="-1" aria-hidden="true">
+<label for="password">Password</label>
+<input id="password" type="password" name="password" autocomplete="current-password" required>
+<label class="keep"><input id="keep" type="checkbox" checked> Remember on this device</label>
+<button>Open</button>
+</form>
+<p id="said" role="alert"></p>
+</main>
+<script>
+(()=>{
+'use strict';
+const $=id=>document.getElementById(id),text=new TextEncoder(),words=new TextDecoder();
+const bytes=s=>Uint8Array.from(atob(s.replace(/\s/g,'')),c=>c.charCodeAt(0));
+const base64=u=>{let s='';for(let i=0;i<u.length;i+=32768)s+=String.fromCharCode(...u.subarray(i,i+32768));return btoa(s)};
+
+// the key made from the password stays in this browser; it can be used here but not read out
+const database=()=>new Promise((ok,no)=>{const r=indexedDB.open('marketintel',1);
+ r.onupgradeneeded=()=>r.result.createObjectStore('keys');r.onsuccess=()=>ok(r.result);r.onerror=()=>no(r.error)});
+const kept=async(mode,ask)=>{const d=await database();return new Promise((ok,no)=>{
+ const q=ask(d.transaction('keys',mode).objectStore('keys'));q.onsuccess=()=>ok(q.result);q.onerror=()=>no(q.error)})};
+const slot=location.pathname;
+
+const keyFrom=async(password,head)=>{
+ const raw=await crypto.subtle.importKey('raw',text.encode(password.trim().normalize('NFC')),'PBKDF2',false,['deriveKey']);
+ return crypto.subtle.deriveKey({name:'PBKDF2',hash:'SHA-256',salt:bytes(head.salt),iterations:head.iterations},raw,
+  {name:'AES-GCM',length:256},false,['encrypt','decrypt'])};
+const open=(key,iv,data,what)=>crypto.subtle.decrypt({name:'AES-GCM',iv,additionalData:text.encode(what)},key,data);
+const seal=async(key,plain,what)=>{const iv=crypto.getRandomValues(new Uint8Array(12));
+ const data=await crypto.subtle.encrypt({name:'AES-GCM',iv,additionalData:text.encode(what)},key,text.encode(plain));
+ return JSON.stringify({iv:base64(iv),data:base64(new Uint8Array(data))})};
+
+const newest=async()=>{const r=await fetch('latest.json?t='+Date.now(),{cache:'no-store'});
+ if(!r.ok)throw Error('The page is being renewed. Please try again in a minute.');return r.json()};
+let head,sealed;
+async function download(){
+ for(let n=0;;n++){head=await newest();const r=await fetch('page-'+head.build+'.bin');
+  if(r.ok){sealed=await r.arrayBuffer();return}
+  if(n)throw Error('The page is being renewed. Please try again in a minute.')}}
+async function read(key){
+ const packed=await open(key,bytes(head.iv),sealed,'page '+head.build);
+ const plain=new Blob([packed]).stream().pipeThrough(new DecompressionStream('gzip'));
+ return JSON.parse(await new Response(plain).text())}
+const wrong=e=>e&&e.name==='OperationError';
+
+function ask(why){$('status').textContent='This page is private.';$('ask').hidden=false;$('said').textContent=why||'';$('password').focus()}
+async function start(){
+ if(!window.crypto||!crypto.subtle||!window.DecompressionStream){
+  $('status').textContent='This browser is too old for this page. Please update it.';return}
+ try{await download()}catch(e){
+  $('status').textContent=navigator.onLine===false?'You are offline.':e.message;return}
+ const key=await kept('readonly',s=>s.get(slot)).catch(()=>null);
+ if(!key)return ask();
+ try{show(key,await read(key))}catch(e){if(!wrong(e))throw e;ask('The password has changed. Please enter the new one.')}}
+$('ask').addEventListener('submit',async e=>{e.preventDefault();
+ const go=e.target.querySelector('button');go.disabled=true;go.textContent='Opening\u2026';$('said').textContent='';
+ try{const key=await keyFrom($('password').value,head),page=await read(key);
+  if($('keep').checked){await kept('readwrite',s=>s.put(key,slot)).catch(()=>0);
+   if(navigator.storage&&navigator.storage.persist)navigator.storage.persist().catch(()=>0)}
+  show(key,page)}
+ catch(e){go.disabled=false;go.textContent='Open';
+  $('said').textContent=wrong(e)?'That is not the password.':'The page could not be opened: '+e.message}});
+
+function show(key,inside){
+ document.open();document.write(inside.page);document.close();
+ const lock=document.createElement('button');lock.textContent='Lock this device';lock.style.cssText='font:inherit;margin-left:8px';
+ lock.onclick=async()=>{await kept('readwrite',s=>s.delete(slot)).catch(()=>0);location.hash='';location.reload()};
+ const foot=document.querySelector('footer');if(foot)foot.append(' ',lock);
+ // a page left open on the phone shows the newest evening when it is looked at again
+ document.addEventListener('visibilitychange',async()=>{if(document.hidden||typing())return;
+  const now=await newest().catch(()=>null);if(now&&now.build!==head.build)location.reload()});
+ extras(key,inside)}
+const typing=()=>['m-symbol','m-shares','m-price'].some(id=>$(id)&&$(id).value);
+
+const el=(tag,cls,txt)=>{const e=document.createElement(tag);if(cls)e.className=cls;if(txt)e.textContent=txt;return e};
+function extras(key,inside){
+ const api='https://api.github.com/repos/'+inside.save.repo+'/contents/';
+ const headers={Authorization:'Bearer '+inside.save.token,Accept:'application/vnd.github+json'};
+ async function get(name){
+  const r=await fetch(api+name+'?ref=data&t='+Date.now(),{headers,cache:'no-store'});
+  if(r.status===404)return{content:null};
+  if(!r.ok)throw Error(r.status===401||r.status===403?'the access to the list has run out (the token for this page has to be renewed on GitHub)':'GitHub answered '+r.status);
+  const j=await r.json(),box=JSON.parse(atob(j.content.replace(/\s/g,'')));
+  try{return{content:JSON.parse(words.decode(await open(key,bytes(box.iv),bytes(box.data),name))),sha:j.sha}}
+  catch(e){if(wrong(e))return{content:null,sha:j.sha};throw e}} // saved under an earlier password
+ today(get);portfolio(key,inside,get,api,headers)}
+
+// what the hourly check found in the last day goes into the red box at the top, the newest first.
+// The evening's page may have told it since: then once is enough
+async function today(get){
+ const top=$('urgent');if(!top)return;
+ const {content}=await get('today.json').catch(()=>({content:null}));
+ const when=t=>Date.parse(t.at.replace(' ','T')),plain=s=>s.replace(/\./g,'-');
+ const told=[...top.querySelectorAll('li')].flatMap(li=>plain(li.dataset.for||'').split(' ')).filter(Boolean);
+ const news=(content||[]).filter(t=>when(t)>Date.parse(head.updated)
+  ||(when(t)>Date.now()-864e5&&!told.includes(plain(t.symbol||''))));
+ if(!news.length)return;
+ let list=top.querySelector('ul');
+ if(!list){const box=el('section','urgent');list=el('ul','news');box.append(el('h2','','Urgent'),list);top.append(box)}
+ news.sort((a,b)=>when(a)-when(b)).forEach(t=>{const li=el('li'),below=el('div','muted');li.append(el('div','',t.headline));
+  below.append(new Date(when(t)).toLocaleString([],{weekday:'short',hour:'numeric',minute:'2-digit'})+'. '+t.detail+' ');
+  if(/^https:\/\//.test(t.url||'')){const a=el('a','','Official source');a.href=t.url;a.target='_blank';a.rel='noopener';below.append(a)}
+  li.append(below);list.prepend(li)})}
+
+function portfolio(key,inside,get,api,headers){
+ const mine=$('mine');if(!mine)return;
+ const none=document.querySelector('#portfolio .nostocks');if(none)none.remove();
+ const store=$('pages'),pages=store?JSON.parse(store.textContent):{};
+ const day=new Date(Date.now()-new Date().getTimezoneOffset()*6e4).toISOString().slice(0,10);
+ mine.innerHTML='<h3>Add a stock or fund</h3><form><label>Bought or sold<select id="m-type"><option value="BUY">Bought</option>'
+  +'<option value="SELL">Sold</option></select></label><label>Stock or ETF<input id="m-symbol" autocomplete="off" autocapitalize="characters" '
+  +'spellcheck="false" placeholder="Name or symbol" required></label><div class="found" id="m-found"></div>'
+  +'<label>How many shares<input id="m-shares" type="number" inputmode="decimal" step="any" min="0" required></label>'
+  +'<label>Price per share ($)<input id="m-price" type="number" inputmode="decimal" step="any" min="0" required></label>'
+  +'<label>Date<input id="m-date" type="date" required></label><button class="go">Add</button></form>'
+  +'<p class="muted said" role="status"></p><div class="own"></div>';
+ const form=mine.querySelector('form'),said=mine.querySelector('.said'),own=mine.querySelector('.own'),found=$('m-found');
+ $('m-date').value=$('m-date').max=day;
+ const tell=(t,bad)=>{said.textContent=t;said.classList.toggle('bad',!!bad)};
+ const name=s=>pages[s.replace('.','-')]?pages[s.replace('.','-')][0]:'';
+ $('m-symbol').addEventListener('input',()=>{const q=$('m-symbol').value.trim().toLowerCase();
+  const rank=([s,p])=>{const n=p[0].toLowerCase();s=s.toLowerCase();
+   return s===q?0:n.startsWith(q)?1:s.startsWith(q)?2:n.split(/[ .,&-]+/).some(w=>w.startsWith(q))?3:9};
+  found.replaceChildren(...(q?Object.entries(pages).map(x=>[rank(x),x]).filter(x=>x[0]<9).sort((a,b)=>a[0]-b[0]).slice(0,5):[])
+   .map(([,[s,p]])=>{const b=el('button','',s+'  '+p[0]);b.type='button';
+    b.onclick=()=>{$('m-symbol').value=s;found.replaceChildren();$('m-shares').focus()};return b}))});
+
+ const plain=n=>Number(n).toLocaleString('en-US',{maximumFractionDigits:6});
+ const money=n=>Number(n).toLocaleString('en-US',{style:'currency',currency:'USD'});
+ const long=d=>new Date(d+'T12:00').toLocaleDateString([],{day:'numeric',month:'long',year:'numeric'});
+ const same=(a,b)=>['date','type','symbol','quantity','price'].every(k=>String(a[k])===String(b[k]));
+ function draw(rows){
+  const trades=rows.filter(r=>r.type==='BUY'||r.type==='SELL');own.replaceChildren();
+  if(!trades.length){own.append(el('p','muted','Nothing entered yet. What you add here is used from the next evening update on: '
+   +'the news then marks what you hold, and the hourly check watches it.'));return}
+  own.append(el('h3','','What you entered'));const ul=el('ul','news');
+  trades.slice().sort((a,b)=>a.date<b.date?1:-1).forEach(r=>{const li=el('li'),what=el('div'),out=el('button','','Remove');
+   what.append(el('div','',(r.type==='BUY'?'Bought ':'Sold ')+plain(r.quantity)+' '+r.symbol+' at '+money(r.price)),
+    el('div','muted',[name(r.symbol),long(r.date)].filter(Boolean).join(', ')));
+   out.type='button';out.setAttribute('aria-label','Remove '+r.symbol+' of '+long(r.date));
+   out.onclick=()=>{if(!confirm('Remove this entry: '+what.firstChild.textContent+'?'))return;
+    out.disabled=true;change(all=>{const i=all.findIndex(x=>same(x,r));return i<0?all:all.filter((_,k)=>k!==i)},'Removed.')
+     .catch(e=>{out.disabled=false;tell('Not removed: '+e.message,1)})};
+   li.append(what,out);ul.append(li)});
+  own.append(ul)}
+ const now=async()=>{const f=await get('portfolio.json');return{rows:f.content||inside.rows,sha:f.sha}};
+ // always on top of what is saved at this moment, which another device may have changed
+ async function change(how,done){
+  for(let n=0;n<3;n++){const {rows,sha}=await now(),next=how(rows);
+   const r=await fetch(api+'portfolio.json',{method:'PUT',headers,body:JSON.stringify({message:'Saved on the page',
+    content:btoa(await seal(key,JSON.stringify(next),'portfolio.json')),branch:'data',...(sha?{sha}:{})})});
+   if(r.ok){draw(next);tell(done+' The next evening update will use it.');return}
+   if(r.status!==409&&r.status!==422)throw Error(r.status===401||r.status===403||r.status===404
+    ?'the access to the list has run out (the token for this page has to be renewed on GitHub)':'GitHub answered '+r.status)}
+  throw Error('the list was being changed elsewhere; please try again')}
+ form.addEventListener('submit',async e=>{e.preventDefault();
+  const typed=$('m-symbol').value.trim(),go=form.querySelector('.go');
+  const full=Object.entries(pages).find(([,p])=>p[0].toLowerCase()===typed.toLowerCase());
+  const row={date:$('m-date').value,type:$('m-type').value,symbol:(full?full[0]:typed.toUpperCase()),
+   quantity:+$('m-shares').value,price:+$('m-price').value};
+  if(!/^[A-Z0-9][A-Z0-9.-]{0,15}$/.test(row.symbol))return tell('Please choose the stock from the list or type its symbol, such as AAPL or VOO.',1);
+  if(!(row.quantity>0&&row.price>0))return tell('Shares and price must be more than zero.',1);
+  if(row.date>day)return tell('The date is still to come.',1);
+  go.disabled=true;go.textContent='Saving\u2026';
+  try{await change(all=>{
+    if(row.type==='SELL'){const left=all.filter(r=>r.symbol===row.symbol&&r.date<=row.date)
+      .reduce((n,r)=>n+(r.type==='BUY'?1:r.type==='SELL'?-1:0)*r.quantity,0);
+     if(row.quantity>left+1e-9&&!confirm('You entered purchases of '+plain(Math.max(0,left))+' '+row.symbol+' up to that day, and '
+      +'this sells '+plain(row.quantity)+'. Unless the share was split in between, a purchase is missing. Save it all the same?'))
+      throw Error('nothing was changed')}
+    return[...all,row]},(row.type==='BUY'?'Added ':'Noted the sale of ')+plain(row.quantity)+' '+row.symbol+'.'+(pages[row.symbol.replace('.','-')]?''
+     :' It is a fund or a company outside the S&P 500, so please make sure the symbol is right.'));
+   ['m-symbol','m-shares','m-price'].forEach(id=>$(id).value='');found.replaceChildren()}
+  catch(e){tell('Not saved: '+e.message,1)}
+  go.disabled=false;go.textContent='Add'});
+ now().then(({rows})=>draw(rows),e=>{draw(inside.rows);tell('The saved list could not be loaded: '+e.message,1)});
+
+ // from a company's page straight to the form
+ const dialog=$('company'),bar=dialog&&dialog.querySelector('.bar');
+ if(bar){const add=el('button','','Add to portfolio');
+  add.onclick=()=>{const m=decodeURIComponent(location.hash).match(/^#c-(.+)$/);if(m)$('m-symbol').value=m[1];
+   // the page itself closes the company and opens the portfolio when the address changes
+   addEventListener('hashchange',()=>$('m-shares').focus(),{once:true});location.hash='#portfolio'};
+  bar.insertBefore(add,bar.querySelector('.close'));
+  const tidy=()=>add.hidden=!/^#c-/.test(location.hash);addEventListener('hashchange',tidy);tidy()}}
+start()
+})();
+</script>
+</body>
+</html>
